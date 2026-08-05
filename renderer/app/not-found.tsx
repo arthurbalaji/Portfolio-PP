@@ -10,7 +10,7 @@ export default function NotFound() {
           This subdomain hasn't been claimed yet, or the portfolio is not published.
         </p>
         <a
-          href="https://proudlypresents.in"
+          href="https://portfolio.proudlypresents.in"
           className="inline-flex items-center gap-2 px-6 py-3 rounded-lg bg-gradient-to-r from-purple-500 to-indigo-600 text-white font-medium hover:from-purple-600 hover:to-indigo-700 transition-all"
         >
           Create your own portfolio →

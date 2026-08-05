@@ -73,7 +73,7 @@ export default async function PortfolioPage() {
 
       {/* Footer */}
       <footer className="border-t border-[var(--border)] py-8 px-6 text-center text-sm text-[var(--muted)]">
-        <p>Built with <a href="https://proudlypresents.in" className="text-[var(--primary)] hover:underline">ProudlyPresents.in</a></p>
+        <p>Built with <a href="https://portfolio.proudlypresents.in" className="text-[var(--primary)] hover:underline">ProudlyPresents.in</a></p>
       </footer>
     </main>
   )
