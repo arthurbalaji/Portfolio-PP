@@ -1,0 +1,3 @@
+-r base.txt
+sentry-sdk[django]>=1.40,<2.0
+django-storages[google]>=1.14,<2.0

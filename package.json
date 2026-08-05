@@ -1,0 +1,16 @@
+{
+  "name": "proudly-presents",
+  "private": true,
+  "version": "0.1.0",
+  "description": "AI Portfolio Builder Platform — ProudlyPresents.in",
+  "scripts": {
+    "dev:dashboard": "pnpm --filter dashboard dev",
+    "dev:renderer": "pnpm --filter renderer dev",
+    "build:dashboard": "pnpm --filter dashboard build",
+    "build:renderer": "pnpm --filter renderer build",
+    "dev": "concurrently \"pnpm dev:dashboard\" \"pnpm dev:renderer\""
+  },
+  "devDependencies": {
+    "concurrently": "^8.2.2"
+  }
+}

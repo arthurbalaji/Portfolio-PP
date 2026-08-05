@@ -1,0 +1,9 @@
+# Copy this file to terraform.tfvars and fill in your values
+project_id  = "your-gcp-project-id"
+region      = "asia-south1"
+domain      = "proudlypresents.in"
+environment = "production"
+db_tier     = "db-f1-micro"       # Use "db-custom-1-3840" for production
+
+api_min_instances      = 1
+renderer_min_instances = 0

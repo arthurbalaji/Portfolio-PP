@@ -1,0 +1,267 @@
+# ═══════════════════════════════════════════════════════
+# Deploy to Production — on push to main (with canary)
+# ═══════════════════════════════════════════════════════
+name: Deploy Production
+
+on:
+  push:
+    branches: [main]
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+env:
+  PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+  REGION: asia-south1
+  REGISTRY: asia-south1-docker.pkg.dev/${{ secrets.GCP_PROJECT_ID }}/proudlypresents
+  DOMAIN: proudlypresents.in
+
+jobs:
+  # ──────────────────────────────────
+  # Build & Push Docker Images
+  # ──────────────────────────────────
+  build:
+    name: Build Images
+    runs-on: ubuntu-latest
+    outputs:
+      image_tag: ${{ steps.meta.outputs.tag }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set image tag
+        id: meta
+        run: |
+          TAG="prod-$(echo $GITHUB_SHA | head -c 7)"
+          echo "tag=$TAG" >> $GITHUB_OUTPUT
+
+      - id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: Configure Docker
+        run: gcloud auth configure-docker ${{ env.REGION }}-docker.pkg.dev --quiet
+
+      - name: Build & push API
+        run: |
+          docker build \
+            -f backend/Dockerfile.prod \
+            -t ${{ env.REGISTRY }}/api:${{ steps.meta.outputs.tag }} \
+            -t ${{ env.REGISTRY }}/api:production \
+            backend/
+          docker push ${{ env.REGISTRY }}/api:${{ steps.meta.outputs.tag }}
+          docker push ${{ env.REGISTRY }}/api:production
+
+      - name: Build & push Renderer
+        run: |
+          docker build \
+            --build-arg NEXT_PUBLIC_API_URL=https://api.${{ env.DOMAIN }} \
+            -t ${{ env.REGISTRY }}/renderer:${{ steps.meta.outputs.tag }} \
+            -t ${{ env.REGISTRY }}/renderer:production \
+            renderer/
+          docker push ${{ env.REGISTRY }}/renderer:${{ steps.meta.outputs.tag }}
+          docker push ${{ env.REGISTRY }}/renderer:production
+
+  # ──────────────────────────────────
+  # Run Migrations
+  # ──────────────────────────────────
+  migrate:
+    name: Run Migrations
+    runs-on: ubuntu-latest
+    needs: build
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: Run migrations
+        run: |
+          gcloud run jobs execute pp-migrate \
+            --region ${{ env.REGION }} \
+            --wait \
+            2>/dev/null || \
+          gcloud run jobs create pp-migrate \
+            --region ${{ env.REGION }} \
+            --image ${{ env.REGISTRY }}/api:${{ needs.build.outputs.image_tag }} \
+            --command "python" \
+            --args "manage.py,migrate,--noinput" \
+            --set-cloudsql-instances ${{ secrets.CLOUD_SQL_CONNECTION }} \
+            --vpc-connector pp-vpc-connector \
+            --service-account pp-api-sa@${{ env.PROJECT_ID }}.iam.gserviceaccount.com \
+            --set-secrets "DJANGO_SECRET_KEY=django-secret-key:latest,DATABASE_URL=database-url:latest" \
+            --set-env-vars "DJANGO_SETTINGS_MODULE=config.settings.prod" \
+            --execute-now \
+            --wait
+
+  # ──────────────────────────────────
+  # Canary Deploy — deploy with no traffic, then promote
+  # ──────────────────────────────────
+  canary-deploy:
+    name: Canary Deploy
+    runs-on: ubuntu-latest
+    needs: [build, migrate]
+
+    steps:
+      - id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      # ─── Deploy API with --no-traffic ───
+      - name: Deploy API (canary — no traffic)
+        run: |
+          gcloud run deploy pp-api \
+            --region ${{ env.REGION }} \
+            --image ${{ env.REGISTRY }}/api:${{ needs.build.outputs.image_tag }} \
+            --no-traffic \
+            --tag canary
+
+      # ─── Smoke test the canary revision ───
+      - name: Smoke test API canary
+        run: |
+          CANARY_URL=$(gcloud run services describe pp-api \
+            --region ${{ env.REGION }} \
+            --format 'value(status.traffic[?tag=="canary"].url)' | head -1)
+
+          for i in $(seq 1 10); do
+            STATUS=$(curl -s -o /dev/null -w '%{http_code}' "${CANARY_URL}/healthz/" || true)
+            if [ "$STATUS" = "200" ]; then
+              echo "✅ Canary health check passed"
+              exit 0
+            fi
+            echo "Attempt $i: status=$STATUS, retrying..."
+            sleep 10
+          done
+          echo "❌ Canary health check FAILED — aborting promotion"
+          exit 1
+
+      # ─── Promote to 100% traffic ───
+      - name: Promote API to 100% traffic
+        run: |
+          gcloud run services update-traffic pp-api \
+            --region ${{ env.REGION }} \
+            --to-latest
+
+      # ─── Deploy Worker (same image as API, different entrypoint) ───
+      - name: Deploy Worker
+        run: |
+          gcloud run deploy pp-worker \
+            --region ${{ env.REGION }} \
+            --image ${{ env.REGISTRY }}/api:${{ needs.build.outputs.image_tag }}
+
+      # ─── Deploy Renderer ───
+      - name: Deploy Renderer (canary)
+        run: |
+          gcloud run deploy pp-renderer \
+            --region ${{ env.REGION }} \
+            --image ${{ env.REGISTRY }}/renderer:${{ needs.build.outputs.image_tag }} \
+            --no-traffic \
+            --tag canary
+
+      - name: Promote Renderer to 100%
+        run: |
+          gcloud run services update-traffic pp-renderer \
+            --region ${{ env.REGION }} \
+            --to-latest
+
+  # ──────────────────────────────────
+  # Deploy Dashboard SPA
+  # ──────────────────────────────────
+  dashboard:
+    name: Deploy Dashboard
+    runs-on: ubuntu-latest
+    needs: build
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'pnpm'
+          cache-dependency-path: dashboard/pnpm-lock.yaml
+
+      - name: Install & Build
+        working-directory: dashboard
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+        env:
+          VITE_API_URL: https://api.${{ env.DOMAIN }}
+
+      - id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: Upload to GCS
+        run: |
+          gsutil -m rsync -r -d dashboard/dist gs://${{ env.PROJECT_ID }}-dashboard-spa/
+
+      - name: Set cache headers
+        run: |
+          gsutil -m setmeta -h "Cache-Control:public, max-age=31536000, immutable" \
+            "gs://${{ env.PROJECT_ID }}-dashboard-spa/assets/**"
+          gsutil -m setmeta -h "Cache-Control:no-cache, no-store" \
+            "gs://${{ env.PROJECT_ID }}-dashboard-spa/index.html"
+
+      - name: Invalidate CDN cache
+        run: |
+          gcloud compute url-maps invalidate-cdn-cache pp-url-map \
+            --host portfolio.${{ env.DOMAIN }} \
+            --path "/*" \
+            --async
+
+  # ──────────────────────────────────
+  # Final Smoke Tests
+  # ──────────────────────────────────
+  smoke:
+    name: Production Smoke Test
+    runs-on: ubuntu-latest
+    needs: [canary-deploy, dashboard]
+
+    steps:
+      - name: Health check API
+        run: |
+          STATUS=$(curl -s -o /dev/null -w '%{http_code}' https://api.${{ env.DOMAIN }}/healthz/)
+          if [ "$STATUS" = "200" ]; then echo "✅ API OK"; else echo "❌ API returned $STATUS"; exit 1; fi
+
+      - name: Check Dashboard
+        run: |
+          STATUS=$(curl -s -o /dev/null -w '%{http_code}' https://portfolio.${{ env.DOMAIN }}/)
+          echo "Dashboard: $STATUS"
+
+      - name: Check Renderer
+        run: |
+          STATUS=$(curl -s -o /dev/null -w '%{http_code}' https://demo.${{ env.DOMAIN }}/)
+          echo "Renderer: $STATUS"
+
+      - name: Summary
+        run: |
+          echo "## 🚀 Production Deployment Complete" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Service | URL |" >> $GITHUB_STEP_SUMMARY
+          echo "|---------|-----|" >> $GITHUB_STEP_SUMMARY
+          echo "| API | https://api.${{ env.DOMAIN }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Dashboard | https://portfolio.${{ env.DOMAIN }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Renderer | https://demo.${{ env.DOMAIN }} |" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Image tag:** \`${{ needs.build.outputs.image_tag }}\`" >> $GITHUB_STEP_SUMMARY
